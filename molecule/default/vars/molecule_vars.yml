@@ -1,2 +1,105 @@
 ---
-dummy: true
+# Acceptance config for the default scenario: a hooks set exercising the
+# major webhook features configurable through the role (trigger rules
+# incl. HMAC signature, argument and environment passing, command output
+# capture on success and failure, custom response codes, http-methods
+# restriction) against a local go-httpbin echo upstream that verify.yml
+# starts on the VM. The upstream stays on localhost so every platform
+# tests independently.
+httpbin_version: "2.26.0"
+httpbin_checksum: "b5160d5ac6c873a859bcfe608d724acf000152dec2783ac0dfbdf655609327d4"
+httpbin_port: 8081
+
+webhook_test_token: SOMETOKEN
+webhook_test_hmac_secret: asecret
+webhook_test_hmac_body: verified-body
+
+webhook_hooks:
+  # payload argument -> command -> httpbin round-trip, output in response
+  - id: echo
+    execute-command: /usr/bin/curl
+    command-working-directory: /var/lib/webhook
+    include-command-output-in-response: true
+    pass-arguments-to-command:
+      - source: string
+        name: "-s"
+      - source: string
+        name: "-X"
+      - source: string
+        name: POST
+      - source: string
+        name: "-d"
+      - source: payload
+        name: message
+      - source: string
+        name: "http://127.0.0.1:{{ httpbin_port }}/post"
+
+  # header-token trigger rule, custom 403 on mismatch, url query argument
+  - id: guarded
+    execute-command: /bin/echo
+    include-command-output-in-response: true
+    trigger-rule:
+      match:
+        type: value
+        value: "{{ webhook_test_token }}"
+        parameter:
+          source: header
+          name: X-Cypress-Token
+    trigger-rule-mismatch-http-response-code: 403
+    pass-arguments-to-command:
+      - source: string
+        name: "guarded-token:"
+      - source: url
+        name: token
+
+  # pass-environment-to-command (HOOK_ prefix, evaluated by the shell)
+  - id: envdump
+    execute-command: /bin/sh
+    include-command-output-in-response: true
+    pass-arguments-to-command:
+      - source: string
+        name: "-c"
+      - source: string
+        name: "printf 'env=%s' \"$HOOK_secret_word\""
+    pass-environment-to-command:
+      - source: payload
+        name: secret_word
+
+  # async execution: immediate response-message with custom success code,
+  # method restricted to POST (GET must yield 405)
+  - id: marker
+    execute-command: /usr/bin/touch
+    command-working-directory: /var/lib/webhook
+    response-message: "Marker hook queued"
+    success-http-response-code: 202
+    http-methods:
+      - POST
+    pass-arguments-to-command:
+      - source: string
+        name: /var/lib/webhook/marker-file
+
+  # failing command: 500 + command output captured via the on-error flag
+  - id: failer
+    execute-command: /bin/sh
+    include-command-output-in-response: true
+    include-command-output-in-response-on-error: true
+    pass-arguments-to-command:
+      - source: string
+        name: "-c"
+      - source: string
+        name: "echo boom >&2; exit 3"
+
+  # HMAC-SHA256 signed payload (signature supplied in a header)
+  - id: signed
+    execute-command: /bin/echo
+    include-command-output-in-response: true
+    trigger-rule:
+      match:
+        type: payload-hmac-sha256
+        secret: "{{ webhook_test_hmac_secret }}"
+        parameter:
+          source: header
+          name: X-Signature
+    pass-arguments-to-command:
+      - source: string
+        name: signature-ok

@@ -1,43 +1,25 @@
 ---
 galaxy_info:
   role_name: sa_webhook_helper
-#  alternate_role_name:
-#    - sa-postgres
-#  standalone: true
   namespace: softasap
   author: vyacheslav voronenko
-  description: webhook is a lightweight incoming webhook server to run shell commands
+  description: installs adnanh/webhook incoming-webhook server as a systemd service with data-driven hooks config
   company: http://www.voronenko.info/
-  # If the issue tracker for your role is not on github, uncomment the
-  # next line and provide a value
-  # issue_tracker_url: http://example.com/issue/tracker
-  # Some suggested licenses:
-  # - BSD (default)
-  # - MIT
-  # - GPLv2
-  # - GPLv3
-  # - Apache
-  # - CC-BY
   license: MIT
   min_ansible_version: "2.18"
-  #
-  # Below are all platforms currently available. Just uncomment
-  # the ones that apply to your role. If you don't see your
-  # platform on this list, let us know and we'll get it added!
-  #
   platforms:
     - name: Ubuntu
       versions:
-        - trusty
-        - xenial
-        - bionic
-        - focal
         - jammy
         - noble
+    - name: Debian
+      versions:
+        - bookworm
+        - trixie
   galaxy_tags:
-    - database
+    - webhook
+    - hooks
+    - automation
+    - development
 
 dependencies: []
-  # List your role dependencies here, one per line.
-  # Be sure to remove the '[]' above if you add dependencies
-  # to this list.
