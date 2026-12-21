@@ -1,0 +1,421 @@
+---
+# Verify playbook for the sa_webhook_helper role. Runs as part of
+# `molecule test` after converge + idempotence. Proves the deployed
+# webhook actually SERVES the functionality it advertises and that is
+# configurable through the role (hooks.json + service flags): trigger
+# rules (value + HMAC signature), custom mismatch/success response
+# codes, argument and environment passing, command output capture (also
+# on failure), http-methods restriction and hot reload. A local
+# go-httpbin echo upstream (single static binary) lets a payload
+# argument round-trip through a real HTTP service.
+- name: Verify role under test
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    # Role defaults are not in scope in a standalone verify play — load
+    # them (and the acceptance vars) so expected values come from the
+    # single source of truth instead of hardcoded copies.
+    - name: Verify | Load role defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Load acceptance vars
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars/molecule_vars.yml"
+
+    # --- Service + deployment layout -------------------------------------
+
+    - name: Verify | Service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert webhook-helper service is enabled and running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['webhook-helper.service'] is defined
+          - ansible_facts.services['webhook-helper.service'].status == 'enabled'
+          - ansible_facts.services['webhook-helper.service'].state == 'running'
+        fail_msg: "webhook-helper service is not enabled and running: {{ ansible_facts.services['webhook-helper.service'] | default('missing') }}"
+        success_msg: "webhook-helper service enabled and running"
+
+    - name: Verify | Stat deployment layout
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ webhook_dir }}/current/webhook"
+        - "{{ webhook_dir }}/{{ webhook_version }}/webhook-linux-amd64/webhook"
+        - "{{ webhook_config_file }}"
+      register: webhook_layout
+
+    - name: Verify | Assert deployment layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ webhook_layout.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Verify | Assert hooks file is root:webhook 0640
+      ansible.builtin.stat:
+        path: "{{ webhook_config_file }}"
+      register: webhook_hooks_file
+
+    - name: Verify | Assert hooks file ownership and mode
+      ansible.builtin.assert:
+        that:
+          - webhook_hooks_file.stat.mode == '0640'
+          - webhook_hooks_file.stat.pw_name == 'root'
+          - webhook_hooks_file.stat.gr_name == webhook_user
+        fail_msg: "hooks file must be root:{{ webhook_user }} 0640, got {{ webhook_hooks_file.stat.pw_name }}:{{ webhook_hooks_file.stat.gr_name }} {{ webhook_hooks_file.stat.mode }}"
+        success_msg: "hooks file is root:{{ webhook_user }} 0640"
+
+    - name: Verify | Report webhook version
+      ansible.builtin.command: "{{ webhook_binary }} -version"
+      register: webhook_version_output
+      changed_when: false
+
+    - name: Verify | Show webhook version
+      ansible.builtin.debug:
+        var: webhook_version_output.stdout
+
+    - name: Verify | Assert deployed version matches webhook_version
+      ansible.builtin.assert:
+        that:
+          - webhook_version in webhook_version_output.stdout
+        fail_msg: "deployed webhook does not report version {{ webhook_version }}: {{ webhook_version_output.stdout }}"
+        success_msg: "deployed webhook reports version {{ webhook_version }}"
+
+    - name: Verify | Wait for webhook listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ webhook_port }}"
+        timeout: 60
+
+    # --- httpbin upstream (go-httpbin, static binary) ---------------------
+
+    - name: Verify | Install curl (hook commands use it)
+      ansible.builtin.package:
+        name: curl
+        state: present
+
+    - name: Verify | Download go-httpbin upstream
+      ansible.builtin.get_url:
+        url: "https://github.com/mccutchen/go-httpbin/releases/download/v{{ httpbin_version }}/go-httpbin-linux-amd64.tar.gz"
+        checksum: "sha256:{{ httpbin_checksum }}"
+        dest: /tmp/go-httpbin-linux-amd64.tar.gz
+        mode: "0644"
+
+    - name: Verify | Create httpbin unpack dir
+      ansible.builtin.file:
+        path: /tmp/httpbin
+        state: directory
+        mode: "0755"
+
+    - name: Verify | Unpack go-httpbin upstream
+      ansible.builtin.unarchive:
+        src: /tmp/go-httpbin-linux-amd64.tar.gz
+        dest: /tmp/httpbin
+        remote_src: true
+        creates: /tmp/httpbin/go-httpbin
+
+    - name: Verify | Start httpbin upstream
+      ansible.builtin.command:
+        argv:
+          - /tmp/httpbin/go-httpbin
+          - -host
+          - 127.0.0.1
+          - -port
+          - "{{ httpbin_port | string }}"
+      async: 1800
+      poll: 0
+      changed_when: false
+
+    - name: Verify | Wait for httpbin upstream
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ httpbin_port }}/get"
+      register: httpbin_ready
+      retries: 20
+      delay: 3
+      until: httpbin_ready.status == 200
+
+    # --- Functional acceptance: argument passing via httpbin --------------
+
+    - name: Verify | Trigger echo hook (payload argument to httpbin upstream)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/echo"
+        method: POST
+        body_format: json
+        body:
+          message: "hello-webhook"
+        status_code: 200
+        return_content: true
+      register: hook_echo
+
+    - name: Verify | Assert payload argument round-tripped via httpbin
+      ansible.builtin.assert:
+        that:
+          - "'hello-webhook' in hook_echo.content"
+        fail_msg: "echo hook did not return the httpbin round-trip output: {{ hook_echo.content | default('') | truncate(300) }}"
+        success_msg: "payload argument round-tripped through the httpbin upstream"
+
+    # --- Functional acceptance: trigger rules -----------------------------
+
+    - name: Verify | Trigger guarded hook with valid token (header rule)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/guarded?token=42"
+        method: POST
+        headers:
+          X-Cypress-Token: "{{ webhook_test_token }}"
+        status_code: 200
+        return_content: true
+      register: hook_guarded_ok
+
+    - name: Verify | Assert url query argument reached the command
+      ansible.builtin.assert:
+        that:
+          - "'guarded-token: 42' in hook_guarded_ok.content"
+        fail_msg: "guarded hook did not echo the url query argument: {{ hook_guarded_ok.content | default('') | truncate(300) }}"
+        success_msg: "header token rule matched and url argument passed"
+
+    - name: Verify | Trigger guarded hook with wrong token (custom 403)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/guarded?token=42"
+        method: POST
+        headers:
+          X-Cypress-Token: WRONGTOKEN
+        status_code: 403
+        return_content: true
+      register: hook_guarded_denied
+
+    - name: Verify | Assert rule mismatch yields the custom 403
+      ansible.builtin.assert:
+        that:
+          - hook_guarded_denied.status == 403
+          - "'Hook rules were not satisfied.' in hook_guarded_denied.content"
+        fail_msg: "guarded hook mismatch did not answer 403 with the mismatch message: {{ hook_guarded_denied.content | default('') | truncate(300) }}"
+        success_msg: "rule mismatch answered the configured 403"
+
+    # --- Functional acceptance: environment passing -----------------------
+
+    - name: Verify | Trigger envdump hook (pass-environment-to-command)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/envdump"
+        method: POST
+        body_format: json
+        body:
+          secret_word: "swordfish"
+        status_code: 200
+        return_content: true
+      register: hook_env
+
+    - name: Verify | Assert payload value reached the command environment
+      ansible.builtin.assert:
+        that:
+          - "'env=swordfish' in hook_env.content"
+        fail_msg: "envdump hook did not expose the payload as HOOK_ environment: {{ hook_env.content | default('') | truncate(300) }}"
+        success_msg: "payload value passed to the command environment"
+
+    # --- Functional acceptance: async hook, response message, 405 ---------
+
+    - name: Verify | Trigger marker hook (async, response-message, 202)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/marker"
+        method: POST
+        status_code: 202
+        return_content: true
+      register: hook_marker
+
+    - name: Verify | Assert immediate response message and success code
+      ansible.builtin.assert:
+        that:
+          - "'Marker hook queued' in hook_marker.content"
+        fail_msg: "marker hook did not answer with the response message: {{ hook_marker.content | default('') | truncate(300) }}"
+        success_msg: "marker hook queued asynchronously with custom 202"
+
+    - name: Verify | Wait for the async command to run
+      ansible.builtin.stat:
+        path: /var/lib/webhook/marker-file
+      register: marker_file
+      until: marker_file.stat.exists
+      retries: 10
+      delay: 2
+
+    - name: Verify | Assert the async command executed
+      ansible.builtin.assert:
+        that:
+          - marker_file.stat.exists
+        fail_msg: "async marker command did not create its file"
+        success_msg: "async marker command executed"
+
+    - name: Verify | Reject GET on a POST-only hook (405)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/marker"
+        method: GET
+        status_code: 405
+      register: hook_method
+
+    - name: Verify | Assert http-methods restriction enforced
+      ansible.builtin.assert:
+        that:
+          - hook_method.status == 405
+        fail_msg: "GET on a POST-only hook did not answer 405"
+        success_msg: "http-methods restriction enforced"
+
+    - name: Verify | Request an unknown hook id (404)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/no-such-hook"
+        method: POST
+        status_code: 404
+        return_content: true
+      register: hook_unknown
+
+    - name: Verify | Assert unknown hook answers 404
+      ansible.builtin.assert:
+        that:
+          - "'Hook not found.' in hook_unknown.content"
+        fail_msg: "unknown hook id did not answer 404 with 'Hook not found.'"
+        success_msg: "unknown hook id answered 404"
+
+    # --- Functional acceptance: failing command output --------------------
+
+
+    - name: Verify | Trigger failer hook (failing command, 500 + output)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/failer"
+        method: POST
+        status_code: 500
+        return_content: true
+      register: hook_fail
+
+    - name: Verify | Assert failing command answers 500 with its output
+      ansible.builtin.assert:
+        that:
+          - "'boom' in hook_fail.content"
+        fail_msg: "failer hook did not capture the failing command output: {{ hook_fail.content | default('') | truncate(300) }}"
+        success_msg: "failing command answered 500 with captured output"
+
+    # --- Functional acceptance: HMAC-signed trigger rule ------------------
+
+    - name: Verify | Compute the valid HMAC-SHA256 signature
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "import hmac, hashlib; print(hmac.new('{{ webhook_test_hmac_secret }}'.encode(), '{{ webhook_test_hmac_body }}'.encode(), hashlib.sha256).hexdigest())"
+      register: hmac_signature
+      changed_when: false
+
+    - name: Verify | Trigger signed hook with valid signature
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/signed"
+        method: POST
+        body: "{{ webhook_test_hmac_body }}"
+        headers:
+          X-Signature: "{{ hmac_signature.stdout }}"
+        status_code: 200
+        return_content: true
+      register: hook_signed_ok
+
+    - name: Verify | Assert signed hook ran for a valid signature
+      ansible.builtin.assert:
+        that:
+          - "'signature-ok' in hook_signed_ok.content"
+        fail_msg: "signed hook did not run for a valid HMAC signature: {{ hook_signed_ok.content | default('') | truncate(300) }}"
+        success_msg: "valid HMAC signature satisfied the trigger rule"
+
+    - name: Verify | Trigger signed hook with a bad signature (evaluation error 500)
+      # upstream treats a bad HMAC as a rule-EVALUATION error (SignatureError
+      # → 500), not a rule mismatch — mismatch messaging is covered by the
+      # guarded hook's 403 case above
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/signed"
+        method: POST
+        body: "{{ webhook_test_hmac_body }}"
+        headers:
+          X-Signature: deadbeef
+        status_code: 500
+        return_content: true
+      register: hook_signed_bad
+
+    - name: Verify | Assert bad signature reports the evaluation error
+      ansible.builtin.assert:
+        that:
+          - hook_signed_bad.status == 500
+          - "'Error occurred while evaluating hook rules.' in hook_signed_bad.content"
+        fail_msg: "bad HMAC signature did not answer 500 with the evaluation error: {{ hook_signed_bad.content | default('') | truncate(300) }}"
+        success_msg: "bad HMAC signature reported the rule evaluation error"
+
+    # --- Functional acceptance: hot reload --------------------------------
+
+    - name: Verify | Snapshot service start time
+      ansible.builtin.command: systemctl show webhook-helper -p ActiveEnterTimestamp --value
+      register: service_started_at
+      changed_when: false
+
+    - name: Verify | Append a hot-reload probe hook
+      # runs as root (verify play is become: true); rewritten in place so
+      # the hotreload watcher picks up the Write event
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import json
+
+        path = "{{ webhook_config_file }}"
+        with open(path) as f:
+            hooks = json.load(f)
+
+        if not any(h["id"] == "hotreload-probe" for h in hooks):
+            hooks.append({
+                "id": "hotreload-probe",
+                "execute-command": "/bin/echo",
+                "include-command-output-in-response": True,
+                "pass-arguments-to-command": [
+                    {"source": "string", "name": "hot-reloaded"},
+                ],
+            })
+            with open(path, "w") as f:
+                json.dump(hooks, f, indent=2)
+        PYEOF
+      changed_when: false
+
+    - name: Verify | Trigger hot-reloaded hook without a service restart
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ webhook_port }}/hooks/hotreload-probe"
+        method: POST
+        status_code: 200
+        return_content: true
+      register: hook_hotreload
+      retries: 15
+      delay: 2
+      until: hook_hotreload.status == 200
+
+    - name: Verify | Assert the hot-reloaded hook serves
+      ansible.builtin.assert:
+        that:
+          - "'hot-reloaded' in hook_hotreload.content"
+        fail_msg: "hooks file change was not picked up without a restart: {{ hook_hotreload.content | default('') | truncate(300) }}"
+        success_msg: "hot-reloaded hook serves without a service restart"
+
+    - name: Verify | Confirm service was not restarted for the reload
+      ansible.builtin.command: systemctl show webhook-helper -p ActiveEnterTimestamp --value
+      register: service_started_after
+      changed_when: false
+
+    - name: Verify | Assert the service start time is unchanged
+      ansible.builtin.assert:
+        that:
+          - service_started_after.stdout == service_started_at.stdout
+        fail_msg: "service restarted to pick up the hooks change — hotreload is not working"
+        success_msg: "service was not restarted for the hooks reload"
+
+    # --- Cleanup -----------------------------------------------------------
+
+    - name: Verify | Stop the httpbin upstream
+      ansible.builtin.command: pkill -x go-httpbin
+      failed_when: false
+      changed_when: false

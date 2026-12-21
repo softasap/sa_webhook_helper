@@ -1,11 +1,35 @@
 ---
 # defaults file for sa_webhook_helper
-webhook_version: 2.8.2
-webhook_port: 8999
-webhook_listen: 0.0.0.0
-webhook_config_file: "{{ webhook_dir }}/hooks.json"
-webhook_env: {}
-webhook_params: ""
-webhook_internal_params: "-ip {{ webhook_listen }} --port {{ webhook_port }} -verbose -hooks {{ webhook_config_file }}"
+# webhook_checksum is the sha256 of the release tarball (GitHub release
+# asset digest) — always update it together with webhook_version.
+webhook_version: "2.8.3"
+webhook_checksum: "sha256:3cdf93f0615f11bfc575c158d0d613666394228f6e830ff6f792178933773f7b"
+
 webhook_dir: /opt/webhook-helper
-webhook_binary: /opt/webhook-helper/current/webhook
+webhook_binary: "{{ webhook_dir }}/current/webhook"
+webhook_config_file: "{{ webhook_dir }}/hooks.json"
+
+webhook_listen: "0.0.0.0"
+webhook_port: 8999
+webhook_urlprefix: "hooks"
+
+# dedicated unprivileged service user — hook commands execute as this user
+webhook_user: webhook
+# writable working directory (webhook writes pass-file-to-command
+# temporaries into the hook's command-working-directory)
+webhook_state_dir: "/var/lib/webhook"
+
+# hooks rendered verbatim into hooks.json — upstream schema:
+# https://github.com/adnanh/webhook/wiki/Hook-Definitions
+# See molecule/default/vars/molecule_vars.yml for a full-featured example.
+webhook_hooks: []
+
+# in-place hooks edits reload live (SIGUSR1/SIGHUP too); ansible
+# re-renders restart the service
+webhook_hotreload: true
+
+# extra CLI flags appended verbatim, e.g. "-secure -cert /path -key /path"
+webhook_params: ""
+
+# environment variables for the service
+webhook_env: {}

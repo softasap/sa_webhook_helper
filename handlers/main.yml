@@ -1,2 +1,10 @@
 ---
 # handlers file for sa_webhook_helper
+- name: Webhook | Restart service
+  ansible.builtin.systemd:
+    name: webhook-helper
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  become: true
+  when: docker_test is not defined

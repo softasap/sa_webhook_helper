@@ -1,0 +1,82 @@
+---
+# Verify playbook for the docker scenario: INSTALL-ONLY.
+# Containers run with docker_test defined → the role skips the systemd
+# unit (no service management exercised inside the test container), so
+# nothing is listening. What this covers: the deployment layout renders,
+# the pinned binary version is deployed and the hooks file exists with
+# the right ownership and parses as JSON. Live functional acceptance
+# (trigger rules, argument passing, output capture, hot reload against
+# an httpbin upstream) runs in the libvirt default scenario
+# (molecule/default/verify.yml).
+- name: Verify role under test (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    # Role defaults are not in scope in a standalone verify play — load
+    # them so the expected version comes from the role's single source
+    # of truth instead of a hardcoded copy.
+    - name: Verify | Load role defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Stat deployment layout
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ webhook_dir }}/current/webhook"
+        - "{{ webhook_dir }}/{{ webhook_version }}/webhook-linux-amd64/webhook"
+        - "{{ webhook_config_file }}"
+      register: webhook_layout
+
+    - name: Verify | Assert deployment layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ webhook_layout.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Verify | Report webhook version
+      ansible.builtin.command: "{{ webhook_binary }} -version"
+      register: webhook_version_output
+      changed_when: false
+
+    - name: Verify | Show webhook version
+      ansible.builtin.debug:
+        var: webhook_version_output.stdout
+
+    - name: Verify | Assert deployed version matches webhook_version
+      ansible.builtin.assert:
+        that:
+          - webhook_version in webhook_version_output.stdout
+        fail_msg: "deployed webhook does not report version {{ webhook_version }}: {{ webhook_version_output.stdout }}"
+        success_msg: "deployed webhook reports version {{ webhook_version }}"
+
+    - name: Verify | Assert hooks file is root:webhook 0640
+      ansible.builtin.stat:
+        path: "{{ webhook_config_file }}"
+      register: webhook_hooks_file
+
+    - name: Verify | Assert hooks file ownership and mode
+      ansible.builtin.assert:
+        that:
+          - webhook_hooks_file.stat.mode == '0640'
+          - webhook_hooks_file.stat.pw_name == 'root'
+          - webhook_hooks_file.stat.gr_name == webhook_user
+        fail_msg: "hooks file must be root:{{ webhook_user }} 0640, got {{ webhook_hooks_file.stat.pw_name }}:{{ webhook_hooks_file.stat.gr_name }} {{ webhook_hooks_file.stat.mode }}"
+        success_msg: "hooks file is root:{{ webhook_user }} 0640"
+
+    - name: Verify | Validate hooks file is parseable JSON
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "import json; json.load(open('{{ webhook_config_file }}'))"
+      changed_when: false

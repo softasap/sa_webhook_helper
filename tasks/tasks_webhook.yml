@@ -1,77 +1,106 @@
 ---
+- name: Webhook | Create service user
+  ansible.builtin.user:
+    name: "{{ webhook_user }}"
+    system: true
+    create_home: true
+    home: "{{ webhook_state_dir }}"
+    shell: /usr/sbin/nologin
+  become: true
+  tags:
+    - webhook
+
+- name: Webhook | Ensure writable working directory
+  ansible.builtin.file:
+    path: "{{ webhook_state_dir }}"
+    state: directory
+    owner: "{{ webhook_user }}"
+    group: "{{ webhook_user }}"
+    mode: "0750"
+  become: true
+  tags:
+    - webhook
+
 - name: Webhook | Download distribution
   ansible.builtin.get_url:
-    url: https://github.com/adnanh/webhook/releases/download/{{ webhook_version }}/webhook-linux-amd64.tar.gz
-    dest: /tmp/webhook-linux-amd64.tar.gz
-    mode: '0600'
+    url: "https://github.com/adnanh/webhook/releases/download/{{ webhook_version }}/webhook-linux-amd64.tar.gz"
+    checksum: "{{ webhook_checksum }}"
+    dest: "/tmp/webhook-{{ webhook_version }}-linux-amd64.tar.gz"
+    mode: "0644"
   become: true
   tags:
     - webhook
 
 - name: Webhook | Create installation dir
   ansible.builtin.file:
-    path: "{{ webhook_dir }}"
+    path: "{{ item }}"
     state: directory
-    mode: '0755'
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ webhook_dir }}"
+    # unarchive (remote_src) requires the versioned dest dir to pre-exist
+    - "{{ webhook_dir }}/{{ webhook_version }}"
   become: true
   tags:
     - webhook
 
-- name: Webhook | unpack distribution
+- name: Webhook | Unpack distribution
+  # versioned target dir: a webhook_version bump re-extracts and re-links,
+  # unchanged runs stay idempotent via the creates guard
   ansible.builtin.unarchive:
-    src: "/tmp/webhook-linux-amd64.tar.gz"
-    dest: "{{ webhook_dir }}"
+    src: "/tmp/webhook-{{ webhook_version }}-linux-amd64.tar.gz"
+    dest: "{{ webhook_dir }}/{{ webhook_version }}"
     remote_src: true
+    creates: "{{ webhook_dir }}/{{ webhook_version }}/webhook-linux-amd64/webhook"
   become: true
   tags:
     - webhook
 
-- name: Webhook | link dir
+- name: Webhook | Ensure binary is executable
   ansible.builtin.file:
-    src: "{{ webhook_dir }}/webhook-linux-amd64/"
+    path: "{{ webhook_dir }}/{{ webhook_version }}/webhook-linux-amd64/webhook"
+    mode: "0755"
+  become: true
+  tags:
+    - webhook
+
+- name: Webhook | Point current symlink at installed version
+  ansible.builtin.file:
+    src: "{{ webhook_dir }}/{{ webhook_version }}/webhook-linux-amd64"
     dest: "{{ webhook_dir }}/current"
-    owner: "root"
-    group: "root"
+    owner: root
+    group: root
     state: link
   become: true
   tags:
     - webhook
 
-- name: Webhook | Create upstart
+- name: Webhook | Render hooks definition
+  # hotreload still serves operator in-place edits (and SIGUSR1/SIGHUP);
+  # ansible re-renders restart the service because the atomic template
+  # replace detaches the fsnotify watcher
   ansible.builtin.template:
-    src: "templates/webhook/webhook.conf.j2"
-    dest: /etc/init/webhook-helper.conf
-    mode: '0644'
-  when: upstart_system == "upstart" and docker_test is not defined
+    src: webhook/hooks.json.j2
+    dest: "{{ webhook_config_file }}"
+    owner: root
+    group: "{{ webhook_user }}"
+    mode: "0640"
   become: true
+  notify: Webhook | Restart service
   tags:
     - webhook
 
-- name: Webhook | Create systemd service
+- name: Webhook | Install systemd unit
   ansible.builtin.template:
-    src: "templates/webhook/webhook.service.j2"
+    src: webhook/webhook.service.j2
     dest: /etc/systemd/system/webhook-helper.service
-    mode: '0644'
-  when: upstart_system == "systemd" and docker_test is not defined
+    owner: root
+    group: root
+    mode: "0644"
+  when: ansible_service_mgr == 'systemd' and docker_test is not defined
   become: true
-  tags:
-    - webhook
-
-- name: Webhook | hooks definition
-  ansible.builtin.template:
-    src: "templates/webhook/hooks.json.j2"
-    dest: "{{ webhook_dir }}/hooks.json"
-    mode: '0600'
-  become: true
-  tags:
-    - webhook
-
-- name: Webhook | Restart
-  ansible.builtin.service:
-    name: webhook-helper
-    state: restarted
-    enabled: true
-  when: upstart_system == "systemd" and docker_test is not defined
-  become: true
+  notify: Webhook | Restart service
   tags:
     - webhook

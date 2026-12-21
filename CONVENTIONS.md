@@ -4,6 +4,10 @@ When we are developing ansible roles we should follow the conventions below.
 Do not change role logic, and remove any existing code without confirmation or PR review,
 other code might depend on role logic, instead, confirm.
 
+Never `git commit`, `git tag`, or run release/publish steps (push to remotes,
+Galaxy import, secret sync) on your own initiative — an agent does this only
+when the user explicitly asks for that exact action in that conversation.
+
 In yaml files, use 2 spaces for indentation.
 
 ## Roles
@@ -11,6 +15,13 @@ In yaml files, use 2 spaces for indentation.
 Role name should be in the format of `sa_<service_name>`
 
 ## Tasks
+
+### Privilege escalation
+No play-level `become` in converge/test plays: the role must never inherit
+global root. Role tasks declare `become: true` individually where they need
+it (package installs, service ops, make install); everything else runs as
+the login user. Molecule pre-tasks that need root (apt cache refresh) carry
+their own `become: true` — it is not inherited by `include_role`.
 
 We should use fully qualified names for modules, as per ansible documentation.
 Some validated names include:

@@ -1,10 +1,13 @@
 sa_webhook_helper
 =================
 
+Role to install [webhook](https://github.com/adnanh/webhook) helper on unix
+based box — a lightweight incoming webhook server to run shell commands —
+as a systemd service running under a dedicated unprivileged user.
 
-Role to install webhook helper on unix based box
-
-Version is controlled by  webhook_version parameter.
+Version is controlled by the `webhook_version` parameter (plus its pinned
+`webhook_checksum`, the sha256 of the release tarball from the GitHub
+release — bump both together).
 
 
 Example:
@@ -25,102 +28,129 @@ Simple
 
      - {
          role: "sa_webhook_helper",
-         webhook_version: 2.6.11,
+         webhook_version: "2.8.3",
          webhook_port: 8999,
-         webhook_listen: 0.0.0.0
+         webhook_listen: "0.0.0.0"
+       }
+
+```
+
+Hooks are data-driven: `webhook_hooks` is rendered verbatim into
+`hooks.json` (upstream schema: [Hook
+Definitions](https://github.com/adnanh/webhook/wiki/Hook-Definitions)),
+so hook configuration lives with the rest of your playbook vars:
+
+```YAML
+
+     - {
+         role: "sa_webhook_helper",
+         webhook_hooks: [
+           {
+             "id": "deploy",
+             "execute-command": "/usr/local/bin/deploy.sh",
+             "command-working-directory": "/srv/app",
+             "response-message": "Deploying...",
+             "include-command-output-in-response": true,
+             "pass-arguments-to-command": [
+               { "source": "payload", "name": "branch" }
+             ],
+             "trigger-rule": {
+               "match": {
+                 "type": "value",
+                 "value": "releasesecret",
+                 "parameter": { "source": "header", "name": "X-Deploy-Token" }
+               }
+             }
+           }
+         ],
        }
 
 ```
 
 
-
-
-
 Webhook binary parameters
+-------------------------
 
 ```
-  -cert string	path to the HTTPS certificate pem file (default "cert.pem")
-  -cipher-suites string   comma-separated list of supported TLS cipher suites
-  -header value    response header to return, specified in format name=value, use multiple times to set multiple headers
-  -hooks value    path to the json file containing defined hooks the webhook should serve, use multiple times to load from different files
-  -hotreload    watch hooks file for changes and reload them automatically
-  -ip string    ip the webhook should serve hooks on (default "0.0.0.0")
-  -key string    path to the HTTPS certificate private key pem file (default "key.pem")
+  -cert string          path to the HTTPS certificate pem file (default "cert.pem")
+  -cipher-suites string comma-separated list of supported TLS cipher suites
+  -header value         response header to return, in name=value format, use multiple times
+  -hooks value          path to the json file containing defined hooks the webhook
+                        should serve, use multiple times to load from different files
+  -hotreload            watch hooks file for changes and reload them automatically
+                        (SIGUSR1/SIGHUP also reload)
+  -http-methods string  comma-separated list of http methods allowed globally
+  -ip string            ip the webhook should serve hooks on (default "0.0.0.0")
+  -key string           path to the HTTPS certificate private key pem file (default "key.pem")
   -list-cipher-suites   list available TLS cipher suites
-  -nopanic    do not panic if hooks cannot be loaded when webhook is not running in verbose mode
-  -port int    port the webhook should serve hooks on (default 9000)
-  -secure     use HTTPS instead of HTTP
-  -template    parse hooks file as a Go template
-  -tls-min-version string    minimum TLS version (1.0, 1.1, 1.2, 1.3) (default "1.2")
-  -urlprefix string    url prefix to use for served hooks (protocol://yourserver:port/PREFIX/:hook-id) (default "hooks")
-  -verbose    show verbose output
-  -version    display webhook version and quit
+  -logfile string       path of the file the webhook logs to (implies -verbose)
+  -max-multipart-mem int    maximum memory for multipart form parsing (default 1048576)
+  -nopanic              do not panic if hooks cannot be loaded when not in verbose mode
+  -pidfile string       path of the file the webhook writes its pid to
+  -port int             port the webhook should serve hooks on (default 9000)
+  -secure               use HTTPS instead of HTTP
+  -socket string        path to a unix socket the webhook should serve on
+  -template             parse hooks file as a Go template
+  -tls-min-version string   minimum TLS version (1.0, 1.1, 1.2, 1.3) (default "1.2")
+  -urlprefix string     url prefix to use for served hooks (protocol://yourserver:port/PREFIX/:hook-id) (default "hooks")
+  -verbose              show verbose output
+  -version              display webhook version and quit
+  -x-request-id         use X-Request-Id header, if present, as request id
 ```
+
+Extra binary parameters can be passed through the `webhook_params` variable,
+e.g. `"-secure -cert /etc/ssl/cert.pem -key /etc/ssl/key.pem"`.
 
 
 Consuming webhooks
 ------------------
 
-### Limit by ID
+Hook definitions go into the `webhook_hooks` list. Below are the classic
+guarding patterns, each with a live curl transcript.
 
-```json
+### Limit by ip whitelist
 
-  {
-    "id": "dateip",
-    "execute-command": "date",
-    "command-working-directory": "/tmp",
-    "include-command-output-in-response": true,
-    "include-command-output-in-response-on-error": true,
-    "response-message": "Executing dateip script",
-    "pass-arguments-to-command":
-    [
-    ],
-    "trigger-rule":
-    {
-      "match":
-      {
-        "type": "ip-whitelist",
-        "ip-range": "192.168.88.1/24"
-      }
-    }
-  },
+```YAML
+
+webhook_hooks:
+  - id: dateip
+    execute-command: /bin/date
+    command-working-directory: /tmp
+    include-command-output-in-response: true
+    include-command-output-in-response-on-error: true
+    response-message: "Executing dateip script"
+    pass-arguments-to-command: []
+    trigger-rule:
+      match:
+        type: ip-whitelist
+        ip-range: "192.168.88.1/24"
+
 ```
-
 
 ### Limit by header
 
-```json
+```YAML
 
-  {
-    "id": "dateheader",
-    "execute-command": "date",
-    "command-working-directory": "/tmp",
-    "include-command-output-in-response": true,
-    "include-command-output-in-response-on-error": true,
-    "response-message": "Executing dateip script",
-    "pass-arguments-to-command":
-    [
-    ],
-    "trigger-rule":
-    {
-      "match":
-      {
-        "type": "value",
-        "value": "SOMETOKEN",
-        "parameter":
-        {
-          "source": "header",
-          "name": "X-Cypress-Token"
-        }
-      }
-    }
-  }
+  - id: dateheader
+    execute-command: /bin/date
+    command-working-directory: /tmp
+    include-command-output-in-response: true
+    include-command-output-in-response-on-error: true
+    response-message: "Executing dateip script"
+    pass-arguments-to-command: []
+    trigger-rule:
+      match:
+        type: value
+        value: SOMETOKEN
+        parameter:
+          source: header
+          name: X-Cypress-Token
 
 ```
 
 ```sh
 
-curl -i -H "X-Cypress-Token: SOMETOKEN" http://192.168.88.11:9000/hooks/dateheader
+curl -i -H "X-Cypress-Token: SOMETOKEN" http://192.168.88.11:8999/hooks/dateheader
 
 HTTP/1.1 200 OK
 Date: Mon, 27 Jan 2020 11:49:48 GMT
@@ -132,33 +162,25 @@ Mon Jan 27 11:49:48 UTC 2020
 
 ### Dummy hook with limit by get parameter
 
-```json
+```YAML
 
-  {
-    "id": "dateget",
-    "execute-command": "date",
-    "response-message": "Executing simple webhook...",
-    "include-command-output-in-response": true,
-    "include-command-output-in-response-on-error": true,
-    "trigger-rule":
-    {
-      "match":
-      {
-        "type": "value",
-        "value": "42",
-        "parameter":
-        {
-          "source": "url",
-          "name": "token"
-        }
-      }
-    }
-  }
+  - id: dateget
+    execute-command: /bin/date
+    response-message: "Executing simple webhook..."
+    include-command-output-in-response: true
+    include-command-output-in-response-on-error: true
+    trigger-rule:
+      match:
+        type: value
+        value: "42"
+        parameter:
+          source: url
+          name: token
 
 ```
 
 ```sh
-curl -i http://192.168.88.11:9000/hooks/dateget?token=42
+curl -i http://192.168.88.11:8999/hooks/dateget?token=42
 
 HTTP/1.1 200 OK
 Date: Mon, 27 Jan 2020 12:12:15 GMT
@@ -194,6 +216,46 @@ location /cypress/ {
 ```
 
 
+Role variables
+--------------
+
+| variable            | default                | meaning                                                               |
+|---------------------|------------------------|-----------------------------------------------------------------------|
+| `webhook_version`   | `2.8.3`                | upstream release tag                                                  |
+| `webhook_checksum`  | tarball sha256         | release integrity pin, update with the version                        |
+| `webhook_dir`       | `/opt/webhook-helper`  | install layout root (versioned dirs + `current` symlink)              |
+| `webhook_binary`    | `current/webhook`      | binary path used by the service                                       |
+| `webhook_config_file` | `hooks.json` in dir  | rendered hooks definition                                             |
+| `webhook_listen`    | `0.0.0.0`              | listen address                                                        |
+| `webhook_port`      | `8999`                 | listen port, hooks are served at `/hooks/<id>`                        |
+| `webhook_urlprefix` | `hooks`                | URL prefix                                                            |
+| `webhook_user`      | `webhook`              | unprivileged service user; hook commands execute as this user         |
+| `webhook_state_dir` | `/var/lib/webhook`     | writable working directory for the service                            |
+| `webhook_hooks`     | `[]`                   | rendered verbatim into `hooks.json`                                   |
+| `webhook_hotreload` | `true`                 | `-hotreload`: in-place hooks edits reload live (SIGUSR1/SIGHUP too); ansible re-renders restart the service |
+| `webhook_params`    | `""`                   | extra CLI flags, e.g. `-secure -cert /path -key /path`                |
+| `webhook_env`       | `{}`                   | environment variables for the service                                 |
+
+
+Testing
+-------
+
+QEMU/libvirt molecule matrix (ubuntu2404, debian13). The verify step
+proves the advertised functionality live: a full-featured hooks set is
+deployed and exercised against a local
+[go-httpbin](https://github.com/mccutchen/go-httpbin) echo upstream —
+trigger rules (value + HMAC signature), custom mismatch/success response
+codes, argument and environment passing, command output capture (also on
+failure), http-methods restriction, and hot reload without a service
+restart. A docker-based molecule scenario (install-only) runs in CI.
+
+```bash
+make molecule-libvirt          # full KVM/QEMU suite
+make molecule-libvirt-converge # converge iteration gate
+make molecule-docker           # CI-shaped docker scenario
+```
+
+
 Usage with ansible galaxy workflow
 ----------------------------------
 
@@ -214,6 +276,12 @@ Please adjust the path accordingly.
 
 ```
 
+requirements.yml snippet:
+
+```YAML
+- src: softasap.sa_webhook_helper
+  name: sa_webhook_helper
+```
 
 
 Copyright and license
@@ -230,4 +298,3 @@ Join gitter discussion channel at [Gitter](https://gitter.im/softasap)
 Discover other roles at  http://www.softasap.com/roles/registry_generated.html
 
 visit our blog at http://www.softasap.com/blog/archive.html
-

@@ -1,7 +1,4 @@
 ---
 # tasks file for sa_webhook_helper
-- name: Include init system detection tasks
-  ansible.builtin.include_tasks: __detect_init_system.yml
-
-- name: Include webhook setup tasks
+- name: Webhook | Include webhook tasks
   ansible.builtin.include_tasks: tasks_webhook.yml
